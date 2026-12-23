@@ -1,0 +1,23 @@
+# Entorno y secretos
+.env
+.venv/
+__pycache__/
+*.pyc
+
+# Contenido de libros y salidas generadas (evita subir PDFs con copyright o caché)
+Capitulos Originales/*
+!Capitulos Originales/.gitkeep
+Capitulos Traducidos/*
+!Capitulos Traducidos/.gitkeep
+Libro Original/
+Libra Original/
+
+# Temporales de RStudio, Pandoc y LaTeX
+.Rhistory
+.RData
+.Rproj.user/
+README.html
+*.log
+*.tex
+*.aux
+*.out
