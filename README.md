@@ -105,6 +105,7 @@ Hacer una prueba rápida con las primeras 2 páginas (o un rango específico com
 .\.venv\Scripts\python.exe pipeline.py --chapters cap1 --step extract --max-pages 2
 .\.venv\Scripts\python.exe pipeline.py --chapters cap1 --step extract --page-range "0-3"
 ```
+La transcripción queda marcada como parcial: al ejecutar después el capítulo completo se vuelve a extraer. Si ya existe una transcripción completa, estas opciones no la sustituyen (usa `--force`).
 
 Ejecutar **solo la traducción** sobre un capítulo ya transcrito en `Capitulos Traducidos/en/cap1.md`:
 ```powershell
@@ -139,6 +140,11 @@ Unir todos los capítulos traducidos hasta el momento en `libro_completo_es.md`:
 Reprocesar un capítulo ignorando la caché previa:
 ```powershell
 .\.venv\Scripts\python.exe pipeline.py --chapters cap2 --force
+```
+
+Ejecutar las pruebas (no requieren Marker, GPU ni clave de API):
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
 ---
