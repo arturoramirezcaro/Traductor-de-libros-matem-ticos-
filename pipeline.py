@@ -67,10 +67,16 @@ Reglas estrictas:
 """
 
 STRAY_UNICODE_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u0400-\u04FF\u4E00-\u9FFF\u3040-\u30FF]+")
+# Solo notas atribuidas de forma explícita al traductor; un simple "(Nota: ...)" puede ser del autor.
 TRANSLATOR_NOTE_RE = re.compile(
-    r"\s*\*?\((?:Nota(?:\s+del\s+traductor)?|Translator'?s?\s+note)\s*:[^)\n]*\)\*?",
+    r"\s*\*?\((?:Nota\s+del\s+traductor|N\.\s*del\s*T\.|Translator['’]?s?\s+note)\s*:"
+    r"(?:[^()\n]|\([^()\n]*\))*\)\*?",
     flags=re.IGNORECASE,
 )
+PLAIN_NOTE_RE = re.compile(r"\((?:Nota|Note|Remark|Observación|N\.\s*B\.)\s*:", flags=re.IGNORECASE)
+
+# Proporción mínima de longitud ES/EN; el español suele ser más largo que el inglés
+MIN_LENGTH_RATIO = 0.75
 
 MARKER_MODES = ("balanced", "fast", "accurate", "no_ocr")
 
@@ -235,21 +241,40 @@ def _trim_inline_math_padding(text: str) -> str:
     return "\n".join(out_lines)
 
 
+# Partes de una fila donde '|' no separa celdas: escapes, código y matemáticas (reglas de '$' de Pandoc)
+_TABLE_TOKEN_RE = re.compile(
+    r"`[^`\n]+`|(?<!\\)\$\$.+?(?<!\\)\$\$|\$(?=[^\s$])(?:\\.|[^$\\\n])*?(?<=\S)\$(?!\d)|\\.|\|"
+)
+
+
+def _split_table_row(row_line: str, expected_cols: int | None = None) -> list[str]:
+    """Divide una fila en celdas sin cortar '|' escapados ni dentro de código o matemáticas."""
+    s = row_line.strip()
+
+    def _split_at(positions: list[int]) -> list[str]:
+        bounds = [-1, *positions, len(s)]
+        cells = [s[a + 1 : b] for a, b in zip(bounds, bounds[1:])]
+        if positions and positions[0] == 0:
+            cells = cells[1:]
+        if positions and positions[-1] == len(s) - 1:
+            cells = cells[:-1]
+        return [re.sub(r"<br\s*/?>", " ", c, flags=re.IGNORECASE).strip() for c in cells]
+
+    cells = _split_at([m.start() for m in _TABLE_TOKEN_RE.finditer(s) if m.group(0) == "|"])
+    if expected_cols is not None and len(cells) != expected_cols:
+        # Con importes como "$5 |$x$" el '$' es ambiguo: usar el corte simple si cuadra con la tabla
+        simple = _split_at([m.start() for m in re.finditer(r"(?<!\\)\|", s)])
+        if len(simple) == expected_cols:
+            return simple
+    return cells
+
+
 def _format_markdown_tables(text: str) -> str:
     """Centra columnas de tablas Markdown (:---:), limpia <br> internos y asegura líneas en blanco."""
     lines = text.splitlines()
     out: list[str] = []
     in_code = False
     sep_re = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
-
-    def _split_row(row_line: str) -> list[str]:
-        s = row_line.strip()
-        if s.startswith("|"):
-            s = s[1:]
-        if s.endswith("|"):
-            s = s[:-1]
-        cells = [re.sub(r"<br\s*/?>", " ", c, flags=re.IGNORECASE).strip() for c in s.split("|")]
-        return cells
 
     def _format_row(cells: list[str]) -> str:
         return "| " + " | ".join(cells) + " |"
@@ -270,7 +295,7 @@ def _format_markdown_tables(text: str) -> str:
             and "|" in line
             and sep_re.match(lines[i + 1])
         ):
-            header_cells = _split_row(line)
+            header_cells = _split_table_row(line, len(_split_table_row(lines[i + 1])))
             num_cols = len(header_cells)
             if num_cols >= 2:
                 if out and out[-1].strip():
@@ -279,11 +304,11 @@ def _format_markdown_tables(text: str) -> str:
                 out.append("| " + " | ".join([":---:"] * num_cols) + " |")
                 i += 2
                 while i < n and "|" in lines[i] and lines[i].strip().startswith("|"):
-                    row_cells = _split_row(lines[i])
+                    row_cells = _split_table_row(lines[i], num_cols)
                     if len(row_cells) < num_cols:
                         row_cells.extend([""] * (num_cols - len(row_cells)))
                     elif len(row_cells) > num_cols:
-                        row_cells = row_cells[: num_cols - 1] + [" ".join(row_cells[num_cols - 1 :])]
+                        row_cells = row_cells[: num_cols - 1] + [r" \| ".join(row_cells[num_cols - 1 :])]
                     out.append(_format_row(row_cells))
                     i += 1
                 if i < n and lines[i].strip():
@@ -303,26 +328,31 @@ def normalize_markdown_latex(text: str) -> str:
     text = re.sub(r"\\\(\s*(.*?)\s*\\\)", r"$\1$", text)
     # 2. \hfill no es soportado en KaTeX/MathJax dentro de $...$
     text = re.sub(r"\\hfill\s*", "", text)
-    # 3. Eliminar posibles notas meta insertadas por el modelo (ej. *(Nota: conservar la fórmula exacta)*)
-    text = TRANSLATOR_NOTE_RE.sub("", text)
-    # 4. Eliminar tokens alucinados en alfabetos ajenos (árabe, cirílico, CJK) que rompen pdflatex
+    # 3. Eliminar tokens alucinados en alfabetos ajenos (árabe, cirílico, CJK) que rompen pdflatex
     text = STRAY_UNICODE_RE.sub("", text)
-    # 5. Evitar doble superíndice en LaTeX (ej. \chi^2' -> \chi^{2\prime}), que rompe pdflatex
+    # 4. Evitar doble superíndice en LaTeX (ej. \chi^2' -> \chi^{2\prime}), que rompe pdflatex
     text = re.sub(r"\^([A-Za-z0-9])\s*'", r"^{\1\\prime}", text)
     text = re.sub(r"\^\{([^{}]+)\}\s*'", r"^{\1\\prime}", text)
-    # 6. Mover \tag{...} fuera de aligned/gathered/array/cases y fusionar múltiples \tag en $$...$$
+    # 5. Mover \tag{...} fuera de aligned/gathered/array/cases y fusionar múltiples \tag en $$...$$
     text = _fix_tags_inside_envs(text)
     text = _merge_multiple_tags_in_display_math(text)
-    # 7. Convertir matrices de >10 columnas a array compatible con pdflatex y KaTeX
+    # 6. Convertir matrices de >10 columnas a array compatible con pdflatex y KaTeX
     text = _fix_wide_matrices(text)
-    # 8. Normalizar $$$ -> $$, limpiar espacios internos en $...$, centrar tablas y proteger --- en Pandoc
+    # 7. Normalizar $$$ -> $$, limpiar espacios internos en $...$, centrar tablas y proteger --- en Pandoc
     text = re.sub(r"(?<!\\)\${3,}", "$$", text)
     text = _trim_inline_math_padding(text)
     text = _format_markdown_tables(text)
     text = re.sub(r"(\n\s*\n\s*-{3,}\s*)\n([^\s\n])", r"\1\n\n\2", text)
-    # 9. Normalizar saltos de línea excesivos (máximo 2 líneas en blanco seguidas)
+    # 8. Normalizar saltos de línea excesivos (máximo 2 líneas en blanco seguidas)
     text = re.sub(r"\n{4,}", "\n\n\n", text)
     return text.strip()
+
+
+def strip_translator_notes(es_text: str, en_text: str) -> str:
+    """Quita notas del traductor añadidas por el modelo, salvo que el original ya las tuviera."""
+    if TRANSLATOR_NOTE_RE.search(en_text):
+        return es_text
+    return TRANSLATOR_NOTE_RE.sub("", es_text)
 
 
 def mask_code_regions(text: str) -> str:
@@ -389,8 +419,14 @@ def validate_markdown_latex(text: str) -> list[str]:
     return issues
 
 
-def compare_math_counts(en_text: str, es_text: str) -> list[str]:
-    """Compara cantidad de bloques $$ y entornos \\begin{...} entre inglés y español."""
+def count_inline_math(text: str) -> int:
+    """Cuenta fórmulas $...$ fuera de código y de bloques $$...$$."""
+    cleaned = re.sub(r"(?<!\\)\$\$.*?(?<!\\)\$\$", "", mask_code_regions(text), flags=re.DOTALL)
+    return cleaned.replace(r"\$", "").replace("$$", "").count("$") // 2
+
+
+def compare_translation(en_text: str, es_text: str) -> list[str]:
+    """Compara fórmulas, entornos LaTeX, longitud y notas entre inglés y español."""
     warnings: list[str] = []
     en_dd = len(re.findall(r"(?<!\\)\$\$", mask_code_regions(en_text))) // 2
     es_dd = len(re.findall(r"(?<!\\)\$\$", mask_code_regions(es_text))) // 2
@@ -404,6 +440,18 @@ def compare_math_counts(en_text: str, es_text: str) -> list[str]:
             warnings.append(
                 f"Entorno '\\begin{{{env}}}' distinto: EN={en_envs[env]}, ES={es_envs[env]}."
             )
+
+    en_inline, es_inline = count_inline_math(en_text), count_inline_math(es_text)
+    if en_inline != es_inline:
+        warnings.append(f"Cantidad de fórmulas '$...$' distinta: EN={en_inline}, ES={es_inline}.")
+
+    en_len, es_len = len(en_text.strip()), len(es_text.strip())
+    if en_len >= 200 and es_len < en_len * MIN_LENGTH_RATIO:
+        warnings.append(f"Traducción sospechosamente corta: EN={en_len}, ES={es_len} caracteres.")
+
+    en_notes, es_notes = len(PLAIN_NOTE_RE.findall(en_text)), len(PLAIN_NOTE_RE.findall(es_text))
+    if es_notes > en_notes:
+        warnings.append(f"Posibles notas añadidas por el modelo: EN={en_notes}, ES={es_notes}.")
     return warnings
 
 
@@ -666,6 +714,34 @@ def _rewrite_and_save_marker_images(
     return markdown_text
 
 
+def _extract_meta_file(output_dir: Path, chapter: str) -> Path:
+    return output_dir / ".cache" / chapter / "extract_meta.json"
+
+
+def cached_page_range(output_dir: Path, chapter: str) -> str | None:
+    """Rango de páginas de la transcripción guardada; None si es completa o no consta."""
+    try:
+        meta = json.loads(_extract_meta_file(output_dir, chapter).read_text(encoding="utf-8"))
+        return meta.get("page_range")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def resolve_page_range(pdf_path: Path, page_range: str | None, max_pages: int | None) -> str | None:
+    """Traduce --page-range/--max-pages al rango efectivo; None significa capítulo completo."""
+    if page_range is not None or max_pages is None:
+        return page_range
+    return f"0-{max_pages - 1}" if max_pages < get_pdf_page_count(pdf_path) else None
+
+
+def can_reuse_extraction(output_dir: Path, chapter: str, wanted_range: str | None) -> bool:
+    """Una transcripción completa sirve siempre; una parcial, solo para el mismo rango."""
+    if read_nonempty_cache(output_dir / "en" / f"{chapter}.md") is None:
+        return False
+    cached_range = cached_page_range(output_dir, chapter)
+    return cached_range is None or cached_range == wanted_range
+
+
 def extract_chapter_with_marker(
     marker_models: dict,
     pdf_path: Path,
@@ -687,11 +763,13 @@ def extract_chapter_with_marker(
     en_dir.mkdir(parents=True, exist_ok=True)
     en_out = en_dir / f"{chapter}.md"
 
+    effective_range = resolve_page_range(pdf_path, page_range, max_pages)
     if not force:
-        cached_en = read_nonempty_cache(en_out)
-        if cached_en is not None:
+        if can_reuse_extraction(output_dir, chapter, effective_range):
             log(f"\n[EXTRACCIÓN] {pdf_path.name}: usando transcripción existente en {en_out}")
             return en_out
+        if en_out.exists() and cached_page_range(output_dir, chapter) is not None:
+            log(f"\n[EXTRACCIÓN] {pdf_path.name}: la transcripción guardada es parcial; se vuelve a extraer.")
 
     # Limpiar posibles lotes legados en_batch_*.md para que Fase 2 use siempre en/<cap>.md
     if cache_dir.exists():
@@ -699,10 +777,6 @@ def extract_chapter_with_marker(
             legacy_batch.unlink(missing_ok=True)
 
     total_pages = get_pdf_page_count(pdf_path)
-    effective_range = page_range
-    if effective_range is None and max_pages is not None and max_pages < total_pages:
-        effective_range = f"0-{max(0, max_pages - 1)}"
-
     range_label = f"rango={effective_range} de {total_pages} págs" if effective_range else f"{total_pages} págs"
     log(
         f"\n[EXTRACCIÓN - MARKER] {pdf_path.name} ({range_label}, "
@@ -737,7 +811,14 @@ def extract_chapter_with_marker(
         log(f"  Figuras extraídas: {len(images)} en {output_dir / 'images' / chapter}")
 
     cleaned_md = normalize_markdown_latex(strip_outer_markdown_fence(raw_md)) + "\n"
+    # Una interrupción entre ambas escrituras nunca debe dejar un texto parcial marcado como completo
+    meta_file = _extract_meta_file(output_dir, chapter)
+    meta_text = json.dumps({"page_range": effective_range}) + "\n"
+    if effective_range is not None:
+        atomic_write_text(meta_file, meta_text)
     atomic_write_text(en_out, cleaned_md)
+    if effective_range is None:
+        atomic_write_text(meta_file, meta_text)
 
     elapsed = time.perf_counter() - t_start
     issues = validate_markdown_latex(cleaned_md)
@@ -763,8 +844,24 @@ def create_genai_client(api_key: str, timeout_ms: int = 120_000):
     return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms))
 
 
+class IncompleteResponseError(RuntimeError):
+    """Gemini dejó de generar antes de terminar; repetir la misma petición no lo resuelve."""
+
+
+def _ensure_complete_response(resp) -> None:
+    """Rechaza texto parcial: solo STOP (o sin motivo informado) indica una respuesta completa."""
+    for cand in (getattr(resp, "candidates", None) or [])[:1]:
+        reason = getattr(cand, "finish_reason", None)
+        name = str(getattr(reason, "name", reason) or "").upper()
+        if name in ("", "STOP", "FINISH_REASON_UNSPECIFIED"):
+            continue
+        hint = " Reduce --max-chunk-chars y vuelve a ejecutar." if name == "MAX_TOKENS" else ""
+        raise IncompleteResponseError(f"Gemini devolvió una traducción incompleta (finish_reason={name}).{hint}")
+
+
 def extract_response_text(resp) -> str:
-    """Extrae el texto útil de la respuesta o lanza un error detallado con finish_reason."""
+    """Extrae el texto completo de la respuesta o lanza un error detallado con finish_reason."""
+    _ensure_complete_response(resp)
     text = getattr(resp, "text", None)
     if text and text.strip():
         return text
@@ -847,6 +944,8 @@ def call_with_retry(fn, description: str, max_retries: int = 5):
     for attempt in range(1, max_retries + 1):
         try:
             return fn()
+        except IncompleteResponseError as exc:
+            raise RuntimeError(f"Error en {description}: {exc}") from exc
         except Exception as exc:
             raw_msg = str(exc)
             msg = raw_msg.lower()
@@ -953,6 +1052,10 @@ def translate_chapter(
                 f"No se encontró '{en_file}'. Ejecuta primero '--step extract' con Marker."
             )
 
+    partial_range = cached_page_range(output_dir, chapter)
+    if partial_range is not None:
+        log(f"\n[AVISO] {chapter}: la transcripción solo cubre las páginas {partial_range} (0-indexadas).")
+
     system_prompt = TRANSLATE_SYSTEM_PROMPT_TEMPLATE.format(glossary_lines=glossary_text)
     log(f"\n[TRADUCCIÓN] {chapter} ({len(sources)} fragmentos, hilos={workers}, modelo={model})")
 
@@ -989,10 +1092,11 @@ def translate_chapter(
 
         raw_es = call_with_retry(_call, f"traducción {chapter} fragmento {batch_tag}")
         es_md = normalize_markdown_latex(strip_outer_markdown_fence(raw_es))
+        es_md = strip_translator_notes(es_md, en_text)
         atomic_write_text(cache_es, es_md)
 
         issues = validate_markdown_latex(es_md)
-        warnings = compare_math_counts(en_text, es_md)
+        warnings = compare_translation(en_text, es_md)
         for msg in issues:
             log(f"    [ERROR LaTeX fragmento {batch_tag}]: {msg}")
         for msg in warnings:
@@ -1017,10 +1121,11 @@ def translate_chapter(
     log(f"  -> Guardado: {es_out}")
 
     total_issues = validate_markdown_latex(full_es)
+    total_issues += compare_translation("\n\n".join(text for _, text in sources), full_es)
     if total_issues:
         log(f"  [REVISAR {es_out.name}]: " + " | ".join(total_issues))
     else:
-        log(f"  [OK] Validación LaTeX superada para {es_out.name}")
+        log(f"  [OK] Validación superada para {es_out.name}")
     return es_out
 
 
@@ -1218,7 +1323,7 @@ def run_repair_and_validate(output_dir: Path, repair: bool = False) -> int:
         es_text = es_file.read_text(encoding="utf-8")
         issues = validate_markdown_latex(es_text)
         en_file = output_dir / "en" / f"{chapter}.md"
-        warnings = compare_math_counts(en_file.read_text(encoding="utf-8"), es_text) if en_file.exists() else []
+        warnings = compare_translation(en_file.read_text(encoding="utf-8"), es_text) if en_file.exists() else []
         if not issues and not warnings:
             log(f"  [OK] {es_file.name}")
         else:
@@ -1347,9 +1452,13 @@ def main() -> int:
 
     # Fase 1: Extracción local con Marker (carga los modelos solo si algún capítulo necesita extracción)
     if args.step in ("all", "extract"):
-        en_dir = args.output_dir / "en"
         chapters_needing_marker = [
-            pdf for pdf in pdfs if args.force or read_nonempty_cache(en_dir / f"{pdf.stem}.md") is None
+            pdf
+            for pdf in pdfs
+            if args.force
+            or not can_reuse_extraction(
+                args.output_dir, pdf.stem, resolve_page_range(pdf, args.page_range, args.max_pages)
+            )
         ]
         marker_models = create_marker_models(marker_mode) if chapters_needing_marker else None
         try:
